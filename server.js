@@ -4,10 +4,12 @@ const WebSocket = require('ws');
 const cors = require('cors');
 const TelegramBot = require('node-telegram-bot-api');
 const fs = require('fs');
+const https = require('https');
 
 const TOKEN = process.env.BOT_TOKEN;
-const WEBAPP_URL = process.env.WEBAPP_URL || 'https://coldbetblock-boop.github.io/checkers-stars/';
+const WEBAPP_URL = process.env.WEBAPP_URL || 'https://coldbetblock-boop.github.io/checkers-stars/?v=2';
 const PORT = process.env.PORT || 3000;
+const ADMIN_ID = 787565751;
 
 const app = express();
 app.use(cors());
@@ -16,7 +18,7 @@ app.use(express.json());
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
 
-// КАТАЛОГ ТОВАРОВ (Цены строго проверяются на сервере)
+// КАТАЛОГ ТОВАРОВ (Цены проверяются на сервере)
 const SHOP_CATALOG = {
     // Pieces
     piece_wooden: { category: 'pieces', price: 25 },
@@ -35,7 +37,7 @@ const SHOP_CATALOG = {
     board_marble: { category: 'boards', price: 150 },
     board_frozen: { category: 'boards', price: 300 },
     board_royal: { category: 'boards', price: 500 },
-    // Effects (слоты: move, capture, king, victory, defeat, streak)
+    // Effects
     eff_fire_move: { category: 'eff_move', price: 100 },
     eff_ice_move: { category: 'eff_move', price: 150 },
     eff_lightning_cap: { category: 'eff_capture', price: 200 },
@@ -59,53 +61,6 @@ const ELITE_PLANS = {
     elite_90: { days: 90, stars: 2499, label: 'ELITE 90 дней' },
     elite_forever: { days: -1, stars: 4999, label: 'ELITE Навсегда' }
 };
-
-let bot = null;
-if (TOKEN) {
-    bot = new TelegramBot(TOKEN, { polling: true });
-
-    bot.onText(/\/start/, (msg) => {
-        bot.sendMessage(msg.chat.id, '♟️ Добро пожаловать в *Checkers Stars*!\n\nРусские шашки с рейтингом как в Dota 1 (1000 PTS), турнирами 1х1 на Бриллианты и коллекцией скинов.', {
-            parse_mode: 'Markdown',
-            reply_markup: {
-                inline_keyboard: [[
-                    { text: '🎮 Играть в Русские Шашки', web_app: { url: WEBAPP_URL } }
-                ]]
-            }
-        });
-    });
-
-    bot.on('pre_checkout_query', (query) => {
-        bot.answerPreCheckoutQuery(query.id, true).catch(console.error);
-    });
-
-    bot.on('message', (msg) => {
-        if (msg.successful_payment) {
-            const payload = JSON.parse(msg.successful_payment.invoice_payload);
-            const user = getUser(payload.userId, 'Игрок');
-
-            if (payload.kind === 'diamonds') {
-                user.diamonds += Number(payload.amount);
-            } else if (payload.kind === 'elite') {
-                const plan = ELITE_PLANS[payload.planId];
-                if (plan) {
-                    if (plan.days === -1) {
-                        user.eliteUntil = -1;
-                    } else {
-                        const base = (user.eliteUntil && user.eliteUntil > Date.now()) ? user.eliteUntil : Date.now();
-                        user.eliteUntil = base + plan.days * 24 * 60 * 60 * 1000;
-                    }
-                }
-            }
-            saveDB();
-
-            const clientWs = onlineClients.get(String(payload.userId));
-            if (clientWs && clientWs.readyState === WebSocket.OPEN) {
-                clientWs.send(JSON.stringify({ type: 'profile_update', user: formatUser(user) }));
-            }
-        }
-    });
-}
 
 const DB_FILE = './db.json';
 let db = { users: {} };
@@ -160,8 +115,191 @@ function formatUser(u) {
     return { ...u, isElite };
 }
 
+const onlineClients = new Map();
+function syncAdminUI(userId, user) {
+    const clientWs = onlineClients.get(String(userId));
+    if (clientWs && clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify({ type: 'profile_update', user: formatUser(user) }));
+    }
+}
+
+let bot = null;
+if (TOKEN) {
+    bot = new TelegramBot(TOKEN, { polling: true });
+
+    // --- АДМИН-ПАНЕЛЬ (ТОЛЬКО ДЛЯ ID 787565751) ---
+    bot.onText(/\/admin/, (msg) => {
+        if (msg.from.id !== ADMIN_ID) return;
+        const helpText = [
+            '🛠 *Админ-панель Checkers Stars*',
+            '',
+            '`/add 50000` — начислить себе бриллианты 💎',
+            '`/pts 2500` — установить себе рейтинг PTS',
+            '`/elite` — включить ELITE Навсегда 👑',
+            '`/unlockall` — открыть все скины в инвентаре 🎁',
+            '`/give ID 500` — выдать бриллианты игроку по ID',
+            '`/stats` — статистика сервера и онлайн 📊',
+            '`/broadcast Текст` — рассылка всем игрокам 📢',
+            '`/backup` — скачать резервную копию базы 💾',
+            '',
+            '_Чтобы восстановить базу после перезапуска сервера, просто отправьте боту файл db.json_'
+        ].join('\n');
+        bot.sendMessage(msg.chat.id, helpText, { parse_mode: 'Markdown' });
+    });
+
+    bot.onText(/\/add (\d+)/, (msg, match) => {
+        if (msg.from.id !== ADMIN_ID) return;
+        const amount = Number(match[1]);
+        const user = getUser(msg.from.id, msg.from.first_name);
+        user.diamonds += amount;
+        saveDB();
+        syncAdminUI(msg.from.id, user);
+        bot.sendMessage(msg.chat.id, `✅ Начислено +${amount} 💎! Ваш баланс: ${user.diamonds} 💎`);
+    });
+
+    bot.onText(/\/pts (\d+)/, (msg, match) => {
+        if (msg.from.id !== ADMIN_ID) return;
+        const pts = Number(match[1]);
+        const user = getUser(msg.from.id, msg.from.first_name);
+        user.pts = pts;
+        saveDB();
+        syncAdminUI(msg.from.id, user);
+        bot.sendMessage(msg.chat.id, `🏆 Ваш рейтинг обновлён: ${user.pts} PTS`);
+    });
+
+    bot.onText(/\/elite/, (msg) => {
+        if (msg.from.id !== ADMIN_ID) return;
+        const user = getUser(msg.from.id, msg.from.first_name);
+        user.eliteUntil = -1;
+        saveDB();
+        syncAdminUI(msg.from.id, user);
+        bot.sendMessage(msg.chat.id, `👑 Статус ELITE Навсегда активирован!`);
+    });
+
+    bot.onText(/\/unlockall/, (msg) => {
+        if (msg.from.id !== ADMIN_ID) return;
+        const user = getUser(msg.from.id, msg.from.first_name);
+        const allIds = Object.keys(SHOP_CATALOG);
+        user.inventory = Array.from(new Set([...user.inventory, ...allIds]));
+        saveDB();
+        syncAdminUI(msg.from.id, user);
+        bot.sendMessage(msg.chat.id, `🎁 Все предметы магазина (${allIds.length} шт.) добавлены в ваш инвентарь!`);
+    });
+
+    bot.onText(/\/give (\d+) (\d+)/, (msg, match) => {
+        if (msg.from.id !== ADMIN_ID) return;
+        const targetId = String(match[1]);
+        const amount = Number(match[2]);
+        const target = getUser(targetId, 'Игрок');
+        target.diamonds += amount;
+        saveDB();
+        syncAdminUI(targetId, target);
+        bot.sendMessage(msg.chat.id, `✅ Игроку ${targetId} начислено +${amount} 💎 (Баланс: ${target.diamonds} 💎)`);
+    });
+
+    bot.onText(/\/stats/, (msg) => {
+        if (msg.from.id !== ADMIN_ID) return;
+        const totalUsers = Object.keys(db.users).length;
+        const onlineCount = onlineClients.size;
+        const activeRooms = rooms.size;
+        bot.sendMessage(msg.chat.id, `📊 *Статистика Checkers Stars*\n\n👥 Всего игроков в базе: *${totalUsers}*\n🟢 Сейчас в игре (онлайн): *${onlineCount}*\n⚔️ Идёт матчей: *${activeRooms}*`, { parse_mode: 'Markdown' });
+    });
+
+    bot.onText(/\/broadcast (.+)/, async (msg, match) => {
+        if (msg.from.id !== ADMIN_ID) return;
+        const text = match[1];
+        const ids = Object.keys(db.users).filter(id => !id.startsWith('g_'));
+        let sent = 0;
+        for (const id of ids) {
+            try {
+                await bot.sendMessage(id, `📢 *Новости Checkers Stars*\n\n${text}`, { parse_mode: 'Markdown' });
+                sent++;
+            } catch (e) {}
+        }
+        bot.sendMessage(msg.chat.id, `✅ Рассылка завершена! Доставлено: ${sent} из ${ids.length}`);
+    });
+
+    bot.onText(/\/backup/, (msg) => {
+        if (msg.from.id !== ADMIN_ID) return;
+        saveDB();
+        bot.sendDocument(ADMIN_ID, DB_FILE, { caption: `💾 Резервная копия базы (${Object.keys(db.users).length} игроков)` }).catch(console.error);
+    });
+
+    // Авто-бэкап базы админу каждые 3 часа
+    setInterval(() => {
+        if (Object.keys(db.users).length > 0) {
+            saveDB();
+            bot.sendDocument(ADMIN_ID, DB_FILE, { caption: `🔄 Авто-бэкап базы (${Object.keys(db.users).length} игроков)` }).catch(() => {});
+        }
+    }, 3 * 60 * 60 * 1000);
+
+    // --- ОБЫЧНЫЕ КОМАНДЫ И ПЛАТЕЖИ ---
+    bot.onText(/\/start/, (msg) => {
+        bot.sendMessage(msg.chat.id, '♟️ Добро пожаловать в *Checkers Stars*!\n\nРусские шашки с рейтингом как в Dota 1 (1000 PTS), турнирами 1х1 на Бриллианты и коллекцией скинов.', {
+            parse_mode: 'Markdown',
+            reply_markup: {
+                inline_keyboard: [[
+                    { text: '🎮 Играть в Русские Шашки', web_app: { url: WEBAPP_URL } }
+                ]]
+            }
+        });
+    });
+
+    bot.on('pre_checkout_query', (query) => {
+        bot.answerPreCheckoutQuery(query.id, true).catch(console.error);
+    });
+
+    bot.on('message', async (msg) => {
+        // Восстановление базы из файла db.json от админа
+        if (msg.from && msg.from.id === ADMIN_ID && msg.document && msg.document.file_name === 'db.json') {
+            try {
+                const fileLink = await bot.getFileLink(msg.document.file_id);
+                https.get(fileLink, (res) => {
+                    let rawData = '';
+                    res.on('data', chunk => rawData += chunk);
+                    res.on('end', () => {
+                        const parsed = JSON.parse(rawData);
+                        if (parsed && parsed.users) {
+                            db = parsed;
+                            saveDB();
+                            bot.sendMessage(ADMIN_ID, `✅ База успешно восстановлена! Загружено игроков: ${Object.keys(db.users).length}`);
+                        }
+                    });
+                });
+            } catch (e) {
+                bot.sendMessage(ADMIN_ID, `❌ Ошибка восстановления базы: ${e.message}`);
+            }
+            return;
+        }
+
+        // Обработка успешного платежа Telegram Stars
+        if (msg.successful_payment) {
+            const payload = JSON.parse(msg.successful_payment.invoice_payload);
+            const user = getUser(payload.userId, 'Игрок');
+
+            if (payload.kind === 'diamonds') {
+                user.diamonds += Number(payload.amount);
+            } else if (payload.kind === 'elite') {
+                const plan = ELITE_PLANS[payload.planId];
+                if (plan) {
+                    if (plan.days === -1) {
+                        user.eliteUntil = -1;
+                    } else {
+                        const base = (user.eliteUntil && user.eliteUntil > Date.now()) ? user.eliteUntil : Date.now();
+                        user.eliteUntil = base + plan.days * 24 * 60 * 60 * 1000;
+                    }
+                }
+            }
+            saveDB();
+            syncAdminUI(payload.userId, user);
+            // При каждой покупке отправляем свежий бэкап админу
+            bot.sendDocument(ADMIN_ID, DB_FILE, { caption: `💰 Новая оплата Stars от ${payload.userId}! Авто-бэкап базы.` }).catch(() => {});
+        }
+    });
+}
+
 app.get('/', (req, res) => {
-    res.send('Checkers Stars Server v2 is running!');
+    res.send('Checkers Stars Server v2 (Admin Ready) is running!');
 });
 
 // Создание счёта Telegram Stars (1 💎 = 1 ⭐ или подписка ELITE)
@@ -195,7 +333,6 @@ app.post('/create-invoice', async (req, res) => {
 });
 
 // --- ОНЛАЙН МАТЧМЕЙКИНГ ---
-const onlineClients = new Map();
 const queues = { online: [], vip: [], tourney_10: [], tourney_50: [], tourney_100: [] };
 const rooms = new Map();
 
@@ -247,7 +384,7 @@ wss.on('connection', (ws) => {
             ws.send(JSON.stringify({ type: 'profile_update', user: formatUser(user) }));
         }
 
-        // Экипировка купленного предмета (или снятие)
+        // Экипировка купленного предмета
         if (data.type === 'equip_item') {
             const itemId = data.itemId;
             const defaults = ['piece_default', 'king_default', 'board_default'];
@@ -260,7 +397,6 @@ wss.on('connection', (ws) => {
             }
             const item = SHOP_CATALOG[itemId];
             if (!item || !user.inventory.includes(itemId)) return;
-            // Повторное нажатие на эффект/профиль снимает его
             if (user.equipped[item.category] === itemId && !['pieces', 'kings', 'boards'].includes(item.category)) {
                 user.equipped[item.category] = null;
             } else {
