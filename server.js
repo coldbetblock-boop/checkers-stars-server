@@ -7,7 +7,7 @@ const fs = require('fs');
 const https = require('https');
 
 const TOKEN = process.env.BOT_TOKEN;
-const WEBAPP_URL = process.env.WEBAPP_URL || 'https://coldbetblock-boop.github.io/checkers-stars/?v=2';
+const WEBAPP_URL = process.env.WEBAPP_URL || 'https://coldbetblock-boop.github.io/checkers-stars/?v=12';
 const PORT = process.env.PORT || 3000;
 const ADMIN_ID = 787565751;
 
@@ -18,26 +18,22 @@ app.use(express.json());
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
 
-// КАТАЛОГ ТОВАРОВ (Цены проверяются на сервере)
+// КАТАЛОГ ТОВАРОВ (Оставлен для совместимости со старыми админ-командами)
 const SHOP_CATALOG = {
-    // Pieces
     piece_wooden: { category: 'pieces', price: 25 },
     piece_silver: { category: 'pieces', price: 75 },
     piece_golden: { category: 'pieces', price: 200 },
     piece_ice: { category: 'pieces', price: 350 },
     piece_inferno: { category: 'pieces', price: 500 },
     piece_cosmic: { category: 'pieces', price: 1000 },
-    // Kings
     king_royal: { category: 'kings', price: 100 },
     king_ice: { category: 'kings', price: 200 },
     king_fire: { category: 'kings', price: 300 },
     king_dark: { category: 'kings', price: 500 },
-    // Boards
     board_wood: { category: 'boards', price: 50 },
     board_marble: { category: 'boards', price: 150 },
     board_frozen: { category: 'boards', price: 300 },
     board_royal: { category: 'boards', price: 500 },
-    // Effects
     eff_fire_move: { category: 'eff_move', price: 100 },
     eff_ice_move: { category: 'eff_move', price: 150 },
     eff_lightning_cap: { category: 'eff_capture', price: 200 },
@@ -45,7 +41,6 @@ const SHOP_CATALOG = {
     eff_golden_win: { category: 'eff_victory', price: 300 },
     eff_defeat: { category: 'eff_defeat', price: 100 },
     eff_win_streak: { category: 'eff_streak', price: 350 },
-    // Profile Customization
     prof_frame_gold: { category: 'frame', price: 100 },
     prof_frame_dia: { category: 'frame', price: 200 },
     prof_frame_anim: { category: 'frame', price: 350 },
@@ -53,6 +48,13 @@ const SHOP_CATALOG = {
     prof_badge_champ: { category: 'badge', price: 250 },
     prof_badge_legend: { category: 'badge', price: 400 },
     prof_bg_prem: { category: 'bg', price: 200 }
+};
+
+const VIP_PLANS = {
+    vip_7: { days: 7, stars: 99, label: 'VIP 7 дней' },
+    vip_30: { days: 30, stars: 299, label: 'VIP 30 дней' },
+    vip_90: { days: 90, stars: 799, label: 'VIP 90 дней' },
+    vip_forever: { days: -1, stars: 1499, label: 'VIP Навсегда' }
 };
 
 const ELITE_PLANS = {
@@ -85,6 +87,7 @@ function getUser(id, defaultName) {
             losses: 0,
             draws: 0,
             streak: 0,
+            vipUntil: 0,
             eliteUntil: 0,
             inventory: ['piece_default', 'king_default', 'board_default'],
             equipped: {
@@ -105,6 +108,8 @@ function getUser(id, defaultName) {
         };
         saveDB();
     }
+    if (db.users[uid].vipUntil === undefined) db.users[uid].vipUntil = 0;
+    if (db.users[uid].draws === undefined) db.users[uid].draws = 0;
     if (!db.users[uid].inventory) db.users[uid].inventory = ['piece_default', 'king_default', 'board_default'];
     if (!db.users[uid].equipped) db.users[uid].equipped = { pieces: 'piece_default', kings: 'king_default', boards: 'board_default' };
     return db.users[uid];
@@ -112,7 +117,20 @@ function getUser(id, defaultName) {
 
 function formatUser(u) {
     const isElite = u.eliteUntil === -1 || (u.eliteUntil && u.eliteUntil > Date.now());
-    return { ...u, isElite };
+    const isVip = isElite || u.vipUntil === -1 || (u.vipUntil && u.vipUntil > Date.now());
+    return { ...u, isVip, isElite };
+}
+
+function getLeaderboard() {
+    return Object.values(db.users)
+        .map(u => ({
+            id: u.id,
+            name: u.name || 'Игрок',
+            ava: u.ava || '♟️',
+            pts: u.pts || 1000
+        }))
+        .sort((a, b) => b.pts - a.pts)
+        .slice(0, 50);
 }
 
 const onlineClients = new Map();
@@ -135,6 +153,7 @@ if (TOKEN) {
             '',
             '`/add 50000` — начислить себе бриллианты 💎',
             '`/pts 2500` — установить себе рейтинг PTS',
+            '`/vip` — включить VIP Навсегда 💠',
             '`/elite` — включить ELITE Навсегда 👑',
             '`/unlockall` — открыть все скины в инвентаре 🎁',
             '`/give ID 500` — выдать бриллианты игроку по ID',
@@ -165,6 +184,15 @@ if (TOKEN) {
         saveDB();
         syncAdminUI(msg.from.id, user);
         bot.sendMessage(msg.chat.id, `🏆 Ваш рейтинг обновлён: ${user.pts} PTS`);
+    });
+
+    bot.onText(/\/vip/, (msg) => {
+        if (msg.from.id !== ADMIN_ID) return;
+        const user = getUser(msg.from.id, msg.from.first_name);
+        user.vipUntil = -1;
+        saveDB();
+        syncAdminUI(msg.from.id, user);
+        bot.sendMessage(msg.chat.id, `💠 Статус VIP Навсегда активирован!`);
     });
 
     bot.onText(/\/elite/, (msg) => {
@@ -235,7 +263,7 @@ if (TOKEN) {
 
     // --- ОБЫЧНЫЕ КОМАНДЫ И ПЛАТЕЖИ ---
     bot.onText(/\/start/, (msg) => {
-        bot.sendMessage(msg.chat.id, '♟️ Добро пожаловать в *Checkers Stars*!\n\nРусские шашки с рейтингом как в Dota 1 (1000 PTS), турнирами 1х1 на Бриллианты и коллекцией скинов.', {
+        bot.sendMessage(msg.chat.id, '♟️ Добро пожаловать в *Checkers Stars*!\n\nРусские шашки с рейтингом (1000 PTS), турнирами 1х1 на Бриллианты и статусами VIP / ELITE.', {
             parse_mode: 'Markdown',
             reply_markup: {
                 inline_keyboard: [[
@@ -250,7 +278,6 @@ if (TOKEN) {
     });
 
     bot.on('message', async (msg) => {
-        // Восстановление базы из файла db.json от админа
         if (msg.from && msg.from.id === ADMIN_ID && msg.document && msg.document.file_name === 'db.json') {
             try {
                 const fileLink = await bot.getFileLink(msg.document.file_id);
@@ -272,13 +299,22 @@ if (TOKEN) {
             return;
         }
 
-        // Обработка успешного платежа Telegram Stars
         if (msg.successful_payment) {
             const payload = JSON.parse(msg.successful_payment.invoice_payload);
             const user = getUser(payload.userId, 'Игрок');
 
             if (payload.kind === 'diamonds') {
                 user.diamonds += Number(payload.amount);
+            } else if (payload.kind === 'vip') {
+                const plan = VIP_PLANS[payload.planId];
+                if (plan) {
+                    if (plan.days === -1) {
+                        user.vipUntil = -1;
+                    } else {
+                        const base = (user.vipUntil && user.vipUntil > Date.now()) ? user.vipUntil : Date.now();
+                        user.vipUntil = base + plan.days * 24 * 60 * 60 * 1000;
+                    }
+                }
             } else if (payload.kind === 'elite') {
                 const plan = ELITE_PLANS[payload.planId];
                 if (plan) {
@@ -292,28 +328,34 @@ if (TOKEN) {
             }
             saveDB();
             syncAdminUI(payload.userId, user);
-            // При каждой покупке отправляем свежий бэкап админу
             bot.sendDocument(ADMIN_ID, DB_FILE, { caption: `💰 Новая оплата Stars от ${payload.userId}! Авто-бэкап базы.` }).catch(() => {});
         }
     });
 }
 
 app.get('/', (req, res) => {
-    res.send('Checkers Stars Server v2 (Admin Ready) is running!');
+    res.send('Checkers Stars Server v3 (Draw + VIP + Leaderboard) is running!');
 });
 
-// Создание счёта Telegram Stars (1 💎 = 1 ⭐ или подписка ELITE)
+// Создание счёта Telegram Stars (1 💎 = 1 ⭐, VIP или ELITE)
 app.post('/create-invoice', async (req, res) => {
     try {
         const { userId, kind, amount, planId } = req.body;
         if (!bot) return res.status(500).json({ error: 'Bot token not configured' });
 
         let title, description, payload, stars;
-        if (kind === 'elite') {
+        if (kind === 'vip') {
+            const plan = VIP_PLANS[planId];
+            if (!plan) return res.status(400).json({ error: 'Неверный тариф VIP' });
+            title = plan.label;
+            description = 'Статус VIP в Checkers Stars: доступ к VIP-столам, голубая рамка и значок VIP';
+            stars = plan.stars;
+            payload = JSON.stringify({ userId: String(userId), kind: 'vip', planId });
+        } else if (kind === 'elite') {
             const plan = ELITE_PLANS[planId];
             if (!plan) return res.status(400).json({ error: 'Неверный тариф ELITE' });
             title = plan.label;
-            description = 'VIP-статус ELITE в Checkers Stars: золотая рамка, значок и эксклюзивные эффекты';
+            description = 'Статус ELITE в Checkers Stars: закрытые комнаты, золотая рамка и значок ELITE';
             stars = plan.stars;
             payload = JSON.stringify({ userId: String(userId), kind: 'elite', planId });
         } else {
@@ -359,6 +401,11 @@ wss.on('connection', (ws) => {
         if (!currentUserId) return;
         const user = getUser(currentUserId);
         const isElite = user.eliteUntil === -1 || (user.eliteUntil && user.eliteUntil > Date.now());
+        const isVip = isElite || user.vipUntil === -1 || (user.vipUntil && user.vipUntil > Date.now());
+
+        if (data.type === 'get_leaderboard') {
+            ws.send(JSON.stringify({ type: 'leaderboard', players: getLeaderboard() }));
+        }
 
         if (data.type === 'update_profile') {
             if (data.name) user.name = data.name.slice(0, 20);
@@ -368,11 +415,9 @@ wss.on('connection', (ws) => {
             ws.send(JSON.stringify({ type: 'profile_update', user: formatUser(user) }));
         }
 
-        // Покупка товара за Бриллианты
         if (data.type === 'buy_shop_item') {
             const item = SHOP_CATALOG[data.itemId];
-            if (!item) return;
-            if (user.inventory.includes(data.itemId)) return;
+            if (!item || user.inventory.includes(data.itemId)) return;
             if (user.diamonds < item.price) {
                 ws.send(JSON.stringify({ type: 'error', message: 'Недостаточно бриллиантов 💎!' }));
                 return;
@@ -384,7 +429,6 @@ wss.on('connection', (ws) => {
             ws.send(JSON.stringify({ type: 'profile_update', user: formatUser(user) }));
         }
 
-        // Экипировка купленного предмета
         if (data.type === 'equip_item') {
             const itemId = data.itemId;
             const defaults = ['piece_default', 'king_default', 'board_default'];
@@ -406,12 +450,11 @@ wss.on('connection', (ws) => {
             ws.send(JSON.stringify({ type: 'profile_update', user: formatUser(user) }));
         }
 
-        // Поиск соперника
         if (data.type === 'find_match') {
             removeFromQueues(currentUserId);
             const mode = data.mode;
-            if (mode === 'vip' && !isElite) {
-                ws.send(JSON.stringify({ type: 'error', message: 'VIP-комнаты доступны только владельцам ELITE статуса!' }));
+            if (mode === 'vip' && !isVip) {
+                ws.send(JSON.stringify({ type: 'error', message: 'VIP-комнаты доступны только владельцам статуса VIP или ELITE!' }));
                 return;
             }
             const bet = mode.startsWith('tourney_') ? Number(mode.split('_')[1]) : 0;
@@ -465,6 +508,60 @@ wss.on('connection', (ws) => {
             const targetWs = onlineClients.get(targetId);
             if (targetWs && targetWs.readyState === WebSocket.OPEN) {
                 targetWs.send(JSON.stringify({ type: 'opp_move', from: data.from, move: data.move }));
+            }
+        }
+
+        // --- ПРЕДЛОЖЕНИЕ, ОТКЛОНЕНИЕ И ПРИНЯТИЕ НИЧЬЕЙ ---
+        if (data.type === 'draw_offer') {
+            const room = rooms.get(data.roomId);
+            if (!room) return;
+            const targetId = room.white === currentUserId ? room.black : room.white;
+            const targetWs = onlineClients.get(targetId);
+            if (targetWs && targetWs.readyState === WebSocket.OPEN) {
+                targetWs.send(JSON.stringify({ type: 'draw_offer' }));
+            }
+        }
+
+        if (data.type === 'draw_decline') {
+            const room = rooms.get(data.roomId);
+            if (!room) return;
+            const targetId = room.white === currentUserId ? room.black : room.white;
+            const targetWs = onlineClients.get(targetId);
+            if (targetWs && targetWs.readyState === WebSocket.OPEN) {
+                targetWs.send(JSON.stringify({ type: 'draw_decline' }));
+            }
+        }
+
+        if (data.type === 'draw_accept') {
+            const room = rooms.get(data.roomId);
+            if (!room) return;
+            rooms.delete(data.roomId);
+
+            const p1 = getUser(room.white);
+            const p2 = getUser(room.black);
+
+            p1.draws = (p1.draws || 0) + 1;
+            p2.draws = (p2.draws || 0) + 1;
+            p1.streak = 0;
+            p2.streak = 0;
+
+            // Возвращаем ставки при ничьей
+            if (room.bet > 0) {
+                p1.diamonds += room.bet;
+                p2.diamonds += room.bet;
+            }
+
+            saveDB();
+
+            const ws1 = onlineClients.get(room.white);
+            const ws2 = onlineClients.get(room.black);
+            const prizeText = room.bet > 0 ? room.bet : 0;
+
+            if (ws1 && ws1.readyState === WebSocket.OPEN) {
+                ws1.send(JSON.stringify({ type: 'match_result', draw: true, win: false, ptsDelta: 0, prize: prizeText, user: formatUser(p1) }));
+            }
+            if (ws2 && ws2.readyState === WebSocket.OPEN) {
+                ws2.send(JSON.stringify({ type: 'match_result', draw: true, win: false, ptsDelta: 0, prize: prizeText, user: formatUser(p2) }));
             }
         }
 
